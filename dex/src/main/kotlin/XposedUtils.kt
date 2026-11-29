@@ -7,6 +7,9 @@ import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.util.Optional
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.properties.ReadOnlyProperty
+import kotlin.properties.ReadWriteProperty
+import kotlin.reflect.KProperty
 
 val methodsCache: ConcurrentHashMap<String, Optional<Method>> = ConcurrentHashMap()
 val fieldsCache: ConcurrentHashMap<String, Optional<Field>> = ConcurrentHashMap()
@@ -16,27 +19,42 @@ val classesNotFound: MutableSet<String> = ConcurrentHashMap.newKeySet()
 fun hook(method: Method, hookInstance: XC_MethodHook) =
     PluginCore.unhookObjs.add(XposedBridge.hookMethod(method, hookInstance))
 
-inline fun Method.before(crossinline callable: (MethodHookParam) -> Unit) =
-    PluginCore.unhookObjs.add(XposedBridge.hookMethod(this, object : XC_MethodHook() {
-        override fun beforeHookedMethod(param: MethodHookParam) {
-            try {
-                callable(param)
-            } catch (e: Throwable) {
-                PluginCore.log("An error occurred in $name.beforeHookedMethod:", exception = e)
-            }
+fun Method.hook(
+    before: ((MethodHookParam) -> Unit)? = null,
+    after: ((MethodHookParam) -> Unit)? = null,
+) = hook(this, object : XC_MethodHook() {
+    override fun beforeHookedMethod(param: MethodHookParam) {
+        before?.let { runLogged("$name.beforeHookedMethod") { it(param) } }
+    }
+
+    override fun afterHookedMethod(param: MethodHookParam) {
+        after?.let { runLogged("$name.afterHookedMethod") { it(param) } }
+    }
+})
+
+fun Method.before(callable: (MethodHookParam) -> Unit) = hook(before = callable)
+
+fun Method.after(callable: (MethodHookParam) -> Unit) = hook(after = callable)
+
+fun Class<*>.afterConstructors(callable: (MethodHookParam) -> Unit) =
+    PluginCore.unhookObjs.addAll(XposedBridge.hookAllConstructors(this, object : XC_MethodHook() {
+        override fun afterHookedMethod(param: MethodHookParam) {
+            runLogged("$name.<init>") { callable(param) }
         }
     }))
 
-//inline fun Method.after(crossinline callable: (MethodHookParam) -> Unit) =
-//    PluginCore.unhookObjs.add(XposedBridge.hookMethod(this, object : XC_MethodHook() {
-//        override fun afterHookedMethod(param: MethodHookParam) {
-//            try {
-//                callable(param)
-//            } catch (e: Throwable) {
-//                PluginCore.jLog("An error occurred in $name.afterHookedMethod:", exception = e)
-//            }
-//        }
-//    }))
+inline fun runLogged(where: String, block: () -> Unit) {
+    try {
+        block()
+    } catch (e: Throwable) {
+        PluginCore.log("An error occurred in $where:", exception = e)
+    }
+}
+
+@Suppress("UNCHECKED_CAST")
+fun <T> MethodHookParam.self() = thisObject as T
+
+inline fun <reified T> MethodHookParam.arg(index: Int) = args[index] as? T
 
 fun findClass(className: String): Class<*>? {
     if (className in classesNotFound) return null
@@ -51,7 +69,7 @@ fun findClass(className: String): Class<*>? {
     }
 }
 
-inline fun <reified T : Any> T.findField(fieldName: String): Field? {
+fun Any.findField(fieldName: String): Field? {
     return try {
         val cacheKey = "${this.javaClass.name}#$fieldName"
         val optionalField = fieldsCache.getOrPut(cacheKey) {
@@ -78,13 +96,13 @@ inline fun <reified T : Any> T.findField(fieldName: String): Field? {
     }
 }
 
-inline fun <reified T : Any> T.getFieldValue(fieldName: String): Any? =
+fun Any.getFieldValue(fieldName: String): Any? =
     this.findField(fieldName)?.get(this)
 
-//inline fun <reified T : Any> T.setFieldValue(fieldName: String, value: Any?) =
-//    this.findField(fieldName)?.set(this, value)
+fun Any.setFieldValue(fieldName: String, value: Any?) =
+    this.findField(fieldName)?.set(this, value)
 
-inline fun <reified T : Any> T.findMethod(methodName: String, argsCount: Int = 0): Method? {
+fun Any.findMethod(methodName: String, argsCount: Int = 0): Method? {
     val targetClass: Class<*> = if (this is Class<*>) this else this.javaClass
     val cacheKey = "${targetClass.name}#$methodName($argsCount)"
 
@@ -122,13 +140,34 @@ fun Class<*>.findMethods(methodName: String): List<Method> =
         .onEach { it.isAccessible = true }
         .also { if (it.isEmpty()) PluginCore.log("No methods named '$methodName' in class $name.") }
 
-inline fun <reified T : Any> T.safeInvoke(methodName: String, argsCount: Int = 0, vararg args: Any?) =
+fun Any.safeInvoke(methodName: String, argsCount: Int = 0, vararg args: Any?) =
     this.findMethod(methodName, argsCount)?.invoke(this, *args)
 
-//fun Method.safeInvoke(vararg args: Any?) {
-//    this.isAccessible = true
-//    this.invoke(this, *args)
-//}
+@Suppress("UNCHECKED_CAST")
+fun <V> field(name: String? = null) = object : ReadWriteProperty<Any, V> {
+    private fun fieldOf(thisRef: Any, property: KProperty<*>) = (name ?: property.name).let {
+        thisRef.findField(it) ?: error("Field '$it' not found in ${thisRef.javaClass.name}")
+    }
+
+    override fun getValue(thisRef: Any, property: KProperty<*>) = fieldOf(thisRef, property).get(thisRef) as V
+
+    override fun setValue(thisRef: Any, property: KProperty<*>, value: V) =
+        fieldOf(thisRef, property).set(thisRef, value)
+}
+
+class BoundMethod(private val target: Any, private val method: Method) {
+    operator fun invoke(vararg args: Any?): Any? = method.invoke(target, *args)
+
+    fun original(vararg args: Any?): Any? = XposedBridge.invokeOriginalMethod(method, target, args)
+}
+
+inline fun <reified R : Any> method(name: String, argsCount: Int) = ReadOnlyProperty<R, BoundMethod> { thisRef, _ ->
+    BoundMethod(thisRef, R::class.java.findMethod(name, argsCount) ?: error("Method '$name' not found in ${R::class.java.name}"))
+}
+
+inline fun <reified R : Any> maxArgsMethod(name: String) = ReadOnlyProperty<R, BoundMethod> { thisRef, _ ->
+    BoundMethod(thisRef, R::class.java.findMaxArgsMethod(name) ?: error("Method '$name' not found in ${R::class.java.name}"))
+}
 
 fun clearReflectionCache() {
     methodsCache.clear()

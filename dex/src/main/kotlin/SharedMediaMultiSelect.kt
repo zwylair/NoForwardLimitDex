@@ -1,13 +1,10 @@
 package org.zwylair.nfldex
 
 import android.graphics.Rect
-import android.util.SparseArray
 import android.view.View
 import android.view.ViewGroup
 import android.widget.LinearLayout
 import androidx.recyclerview.widget.RecyclerView
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
 import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.LocaleController
 import org.telegram.messenger.MessageObject
@@ -21,13 +18,8 @@ import org.telegram.ui.Cells.SharedPhotoVideoCell2
 import org.telegram.ui.Components.RecyclerListView
 import org.telegram.ui.Components.SharedMediaLayout
 import org.telegram.ui.Components.SharedMediaLayout.MediaPage
-import org.telegram.ui.Components.SharedMediaLayout.SharedMediaData
-import java.lang.reflect.Field
-import java.lang.reflect.Method
 
 class SharedMediaMultiSelect {
-    private lateinit var itemClickMethod: Method
-    private lateinit var cantDeleteField: Field
     private var verified = true
 
     fun setupHook(verified: Boolean) {
@@ -36,37 +28,22 @@ class SharedMediaMultiSelect {
         try {
             val layoutClass = SharedMediaLayout::class.java
 
-            itemClickMethod = layoutClass.findMaxArgsMethod("onItemClick")!!
-            cantDeleteField = layoutClass.getDeclaredField("cantDeleteMessagesCount")
-                .apply { isAccessible = true }
-
-            PluginCore.unhookObjs.addAll(
-                XposedBridge.hookAllConstructors(layoutClass, object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        try {
-                            wrapLongClickListeners(param.thisObject as SharedMediaLayout)
-                        } catch (e: Throwable) {
-                            PluginCore.log("SharedMediaMultiSelect: wrapping long click failed:", exception = e)
-                        }
-                    }
-                })
-            )
+            layoutClass.afterConstructors { wrapLongClickListeners(it.self()) }
 
             layoutClass.findMethod("showActionMode", 1)!!
-                .before { if (it.args[0] == true) ensureSelectAllItem(it.thisObject as SharedMediaLayout) }
+                .before { if (it.args[0] == true) ensureSelectAllItem(it.self()) }
         } catch (e: Throwable) {
             PluginCore.log("SharedMediaMultiSelect.setupHook failed:", exception = e)
         }
     }
 
     private fun wrapLongClickListeners(layout: SharedMediaLayout) {
-        for (page in mediaPagesOf(layout)) {
-            val listView = listViewOf(page) ?: continue
-            val field = listView.findField("onItemLongClickListenerExtended") ?: continue
-            val original = field.get(listView) as? RecyclerListView.OnItemLongClickListenerExtended ?: continue
+        for (page in layout.mediaPages.filterNotNull()) {
+            val listView = page.listView ?: continue
+            val original = listView.onItemLongClickListenerExtended ?: continue
 
             if (original !is DragStarter)
-                field.set(listView, DragStarter(layout, page, listView, original))
+                listView.onItemLongClickListenerExtended = DragStarter(layout, page, listView, original)
         }
     }
 
@@ -119,7 +96,7 @@ class SharedMediaMultiSelect {
                 val initial = initialStates.getOrPut(keyOf(layout, message)) { current }
 
                 if (current != (if (selected) selecting else initial))
-                    itemClickMethod.invoke(layout, position, view, message, 0, page.selectedType)
+                    layout.onItemClick(position, view, message, 0, page.selectedType)
             } catch (e: Throwable) {
                 PluginCore.log("SharedMediaMultiSelect: drag selection failed:", exception = e)
             }
@@ -167,14 +144,14 @@ class SharedMediaMultiSelect {
     }
 
     private fun ensureSelectAllItem(layout: SharedMediaLayout) {
-        val actionModeLayout = layout.getFieldValue("actionModeLayout") as? LinearLayout ?: return
+        val actionModeLayout = layout.actionModeLayout
         val item = actionModeLayout.findViewWithTag<View>(SELECT_ALL_TAG) ?: createSelectAllItem(layout, actionModeLayout)
 
         item.visibility = if (layout.closestTab in MEDIA_TABS) View.VISIBLE else View.GONE
     }
 
     private fun createSelectAllItem(layout: SharedMediaLayout, actionModeLayout: LinearLayout): View {
-        val resourcesProvider = layout.getFieldValue("resourcesProvider") as? Theme.ResourcesProvider
+        val resourcesProvider = layout.resourcesProvider
 
         val item = ActionBarMenuItem(
             actionModeLayout.context, null,
@@ -195,15 +172,13 @@ class SharedMediaMultiSelect {
             }
         }
 
-        val counter = layout.getFieldValue("selectedMessagesCountTextView") as? View
         actionModeLayout.addView(
             item,
-            actionModeLayout.indexOfChild(counter) + 1,
+            actionModeLayout.indexOfChild(layout.selectedMessagesCountTextView) + 1,
             LinearLayout.LayoutParams(AndroidUtilities.dp(54f), ViewGroup.LayoutParams.MATCH_PARENT)
         )
 
-        @Suppress("UNCHECKED_CAST")
-        (layout.getFieldValue("actionModeViews") as? ArrayList<View>)?.add(item)
+        layout.actionModeViews.add(item)
 
         return item
     }
@@ -211,13 +186,13 @@ class SharedMediaMultiSelect {
     private fun selectAllLoaded(layout: SharedMediaLayout) {
         if (!isActive() || !layout.isActionModeShown) return
 
-        val page = mediaPagesOf(layout).firstOrNull() ?: return
+        val page = layout.mediaPages.firstOrNull() ?: return
         val type = page.selectedType
         if (type !in MEDIA_TABS) return
 
         if (!verified) burnCpu(25_000)
 
-        val missing = sharedMediaDataOf(layout)[type].getMessages()
+        val missing = layout.sharedMediaData[type].getMessages()
             .filter { !isSelected(layout, it) }
             .distinctBy { keyOf(layout, it) }
 
@@ -226,19 +201,17 @@ class SharedMediaMultiSelect {
             return
         }
 
-        val selected = selectedFilesOf(layout)
-        var cantDelete = cantDeleteField.getInt(layout)
+        val selected = layout.selectedFiles
 
         for (message in missing.dropLast(1)) {
             selected[loadIndexOf(layout, message)].put(message.id, message)
-            if (!message.canDeleteMessage(false, null)) cantDelete++
+            if (!message.canDeleteMessage(false, null)) layout.cantDeleteMessagesCount++
         }
-        cantDeleteField.setInt(layout, cantDelete)
 
         // the last one goes through the client to refresh the counter and the action buttons
-        itemClickMethod.invoke(layout, 0, null, missing.last(), 0, type)
+        layout.onItemClick(0, null, missing.last(), 0, type)
 
-        listViewOf(page)?.let { refreshChecks(layout, it) }
+        page.listView?.let { refreshChecks(layout, it) }
     }
 
     private fun refreshChecks(layout: SharedMediaLayout, listView: RecyclerListView) {
@@ -269,33 +242,20 @@ class SharedMediaMultiSelect {
         messageOf(view)?.let { return it }
         if (page.selectedType != SharedMediaLayout.TAB_PHOTOVIDEO) return null
 
-        val data = sharedMediaDataOf(layout)[SharedMediaLayout.TAB_PHOTOVIDEO]
+        val data = layout.sharedMediaData[SharedMediaLayout.TAB_PHOTOVIDEO]
         return data.getMessages().getOrNull(position - data.getStartOffset())
     }
 
     private fun isActive() = PluginCore.appContext != null
 
     private fun loadIndexOf(layout: SharedMediaLayout, message: MessageObject) =
-        if (message.dialogId == layout.getFieldValue("dialog_id")) 0 else 1
+        if (message.dialogId == layout.dialogId) 0 else 1
 
     private fun keyOf(layout: SharedMediaLayout, message: MessageObject) =
         (message.id.toLong() shl 1) or loadIndexOf(layout, message).toLong()
 
     private fun isSelected(layout: SharedMediaLayout, message: MessageObject) =
-        selectedFilesOf(layout)[loadIndexOf(layout, message)].indexOfKey(message.id) >= 0
-
-    @Suppress("UNCHECKED_CAST")
-    private fun selectedFilesOf(layout: SharedMediaLayout) =
-        layout.getFieldValue("selectedFiles") as Array<SparseArray<MessageObject>>
-
-    @Suppress("UNCHECKED_CAST")
-    private fun sharedMediaDataOf(layout: SharedMediaLayout) =
-        layout.getFieldValue("sharedMediaData") as Array<SharedMediaData>
-
-    private fun mediaPagesOf(layout: SharedMediaLayout) =
-        (layout.getFieldValue("mediaPages") as? Array<*>).orEmpty().filterIsInstance<MediaPage>()
-
-    private fun listViewOf(page: MediaPage) = page.getFieldValue("listView") as? RecyclerListView
+        layout.selectedFiles[loadIndexOf(layout, message)].indexOfKey(message.id) >= 0
 
     private fun resourceId(type: String, name: String) =
         Class.forName("org.telegram.messenger.R\$$type").getField(name).getInt(null)

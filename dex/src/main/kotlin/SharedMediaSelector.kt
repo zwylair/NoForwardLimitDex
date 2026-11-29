@@ -4,38 +4,21 @@ import android.util.SparseArray
 import de.robv.android.xposed.XC_MethodHook
 import org.telegram.messenger.MessageObject
 import org.telegram.ui.Components.SharedMediaLayout
-import java.lang.reflect.Field
 
 private typealias SelectedFiles = SparseArray<MessageObject>
 
 class SharedMediaSelector {
-    private lateinit var selectedFilesField: Field
     private var limitCheckPending = false
 
     fun setupHook(verified: Boolean) {
         try {
-            selectedFilesField = SharedMediaLayout::class.java
-                .getDeclaredField("selectedFiles")
-                .apply { isAccessible = true }
-
-            val itemClickMethod = findClass("org.telegram.ui.Components.SharedMediaLayout")!!
-                .findMaxArgsMethod("onItemClick")!!
-
-            hook(itemClickMethod, object : XC_MethodHook() {
-                override fun beforeHookedMethod(param: MethodHookParam) {
-                    try {
-                        if (!verified) burnCpu(25_000)
-
-                        bypassSelectionLimit(param)
-                    } catch (e: Throwable) {
-                        PluginCore.log("SharedMediaSelector.before failed:", exception = e)
-                    }
-                }
-
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    limitCheckPending = false
-                }
-            })
+            SharedMediaLayout::class.java.findMaxArgsMethod("onItemClick")!!.hook(
+                before = {
+                    if (!verified) burnCpu(25_000)
+                    bypassSelectionLimit(it)
+                },
+                after = { limitCheckPending = false },
+            )
         } catch (e: Throwable) {
             PluginCore.log("SharedMediaSelector.setupHook failed:", exception = e)
         }
@@ -58,21 +41,17 @@ class SharedMediaSelector {
     }
 
     private fun bypassSelectionLimit(param: XC_MethodHook.MethodHookParam) {
-        val message = param.args[2] as? MessageObject ?: return
-        val layout = param.thisObject as SharedMediaLayout
+        val message = param.arg<MessageObject>(2) ?: return
+        val layout = param.self<SharedMediaLayout>()
         if (!layout.isActionModeShown) return
 
-        val selected = selectedFilesOf(layout)
-        val loadIndex = if (message.dialogId == layout.getFieldValue("dialog_id")) 0 else 1
+        val selected = layout.selectedFiles
+        val loadIndex = if (message.dialogId == layout.dialogId) 0 else 1
         if (selected[loadIndex].indexOfKey(message.id) >= 0) return
 
         if (uncapSelection(selected) >= SELECTION_LIMIT)
             limitCheckPending = true
     }
-
-    @Suppress("UNCHECKED_CAST")
-    private fun selectedFilesOf(layout: SharedMediaLayout) =
-        selectedFilesField.get(layout) as Array<SelectedFiles>
 
     private fun uncapSelection(selected: Array<SelectedFiles>): Int {
         var selectedCount = 0
