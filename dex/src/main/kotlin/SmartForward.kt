@@ -4,7 +4,6 @@ import de.robv.android.xposed.XC_MethodHook
 import org.telegram.messenger.AccountInstance
 import org.telegram.messenger.MessageObject
 import org.telegram.messenger.MessagesController
-import org.telegram.tgnet.TLRPC
 
 class SmartForwardManager {
     fun setupHook() {
@@ -94,19 +93,23 @@ class SmartForwardManager {
         val dialogId = dialogId
 
         if (dialogId < 0) {
-            val chat = controller.getChat(-dialogId) ?: return false
-            return chat.noforwards || controller.isRestrictedHere(chat.restriction_reason)
+            val chat = controller.safeInvoke("getChat", 1, -dialogId) ?: return false
+            return chat.getFieldValue("noforwards") == true ||
+                controller.isRestrictedHere(chat.getFieldValue("restriction_reason") as? List<*>)
         }
 
-        val userFull = controller.getUserFull(dialogId) ?: return false
-        return userFull.noforwards_my_enabled || userFull.noforwards_peer_enabled
+        val userFull = controller.safeInvoke("getUserFull", 1, dialogId) ?: return false
+        return userFull.getFieldValue("noforwards_my_enabled") == true ||
+            userFull.getFieldValue("noforwards_peer_enabled") == true
     }
 
-    private fun MessagesController.isRestrictedHere(reasons: List<TLRPC.RestrictionReason>?): Boolean =
-        reasons.orEmpty().any { reason ->
-            reason.platform in RESTRICTED_PLATFORMS &&
-                reason.reason != "sensitive" &&
-                ignoreRestrictionReasons?.contains(reason.reason) != true
+    private fun MessagesController.isRestrictedHere(reasons: List<*>?): Boolean =
+        reasons.orEmpty().filterNotNull().any {
+            val reason = it.getFieldValue("reason") as? String
+
+            it.getFieldValue("platform") in RESTRICTED_PLATFORMS &&
+                reason != "sensitive" &&
+                ignoreRestrictionReasons?.contains(reason) != true
         }
 
     private companion object {

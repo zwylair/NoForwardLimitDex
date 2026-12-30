@@ -8,7 +8,6 @@ import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.BuildVars
 import org.telegram.messenger.ChatObject
 import org.telegram.messenger.MessageObject
-import org.telegram.tgnet.TLRPC
 import org.telegram.ui.ChatActivity
 
 private typealias SelectedMessages = ChatActivity.SparseArrayWithTouch<MessageObject>
@@ -158,14 +157,15 @@ class SelectorManager {
         }, delay.coerceAtLeast(0))
     }
 
-    private fun canReplyIn(chat: TLRPC.Chat?) =
-        chat == null || !chat.noforwards || ChatObject.canWriteToChat(chat)
+    private fun canReplyIn(chat: Any?) =
+        chat == null || chat.getFieldValue("noforwards") != true ||
+            ChatObject::class.java.safeInvoke("canWriteToChat", 1, chat) == true
 
     private fun updateReplyButtonVisibility(chatActivity: ChatActivity) {
         if (chatActivity.selectedMessagesIds[0].size() != 1) return
 
         val shouldShow = chatActivity.chatMode != ChatActivity.MODE_SCHEDULED
-            && canReplyIn(chatActivity.currentChat)
+            && canReplyIn(chatActivity.getFieldValue("currentChat"))
 
         if (isNewButtonsLayout)
             chatActivity.actionsButtonsLayout.safeInvoke("showReplyButton", 2, shouldShow, true)

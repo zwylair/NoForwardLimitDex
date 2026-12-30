@@ -108,16 +108,14 @@ object ForwardCopier {
             )
 
             is TLRPC.TL_messageMediaContact -> {
-                val user = TLRPC.TL_user().apply {
-                    id = media.user_id
-                    first_name = media.first_name
-                    last_name = media.last_name
-                    phone = media.phone_number
+                val user = newUser().apply {
+                    setFieldValue("id", media.user_id)
+                    setFieldValue("first_name", media.first_name)
+                    setFieldValue("last_name", media.last_name)
+                    setFieldValue("phone", media.phone_number)
                 }
 
-                helper.sendMessage(
-                    SendMessageParams.of(user, target.peer, replyTo, replyTo, null, null, target.notify, target.scheduleDate, 0)
-                )
+                helper.sendMessage(messageParams(null, target).apply { setFieldValue("user", user) })
             }
 
             is TLRPC.TL_messageMediaDocument -> sendDocument(account, msg, target)
@@ -130,13 +128,21 @@ object ForwardCopier {
         val text = owner.message
         if (text.isNullOrEmpty()) return
 
-        account.sendMessagesHelper.sendMessage(
-            SendMessageParams.of(
-                text, target.peer, target.replyToTopMsg, target.replyToTopMsg, null, true,
-                owner.entities, null, null, target.notify, target.scheduleDate, 0, null, false,
-            )
-        )
+        account.sendMessagesHelper.sendMessage(messageParams(text, target).apply { entities = owner.entities })
     }
+
+    private fun messageParams(text: String?, target: ForwardTarget) = SendMessageParams.of(text, target.peer).apply {
+        replyToMsg = target.replyToTopMsg
+        replyToTopMsg = target.replyToTopMsg
+        notify = target.notify
+        scheduleDate = target.scheduleDate
+    }
+
+    private fun newUser(): Any =
+        (runCatching { Class.forName("org.telegram.tlgen.TLGen_User_user") }.getOrNull()
+            ?: Class.forName("org.telegram.tgnet.TLRPC\$TL_user"))
+            .getDeclaredConstructor()
+            .newInstance()
 
     private fun sendDocument(account: AccountInstance, msg: MessageObject, target: ForwardTarget) {
         val owner = msg.messageOwner

@@ -95,8 +95,10 @@ class SharedMediaMultiSelect {
                 val current = isSelected(layout, message)
                 val initial = initialStates.getOrPut(keyOf(layout, message)) { current }
 
-                if (current != (if (selected) selecting else initial))
+                if (current != (if (selected) selecting else initial)) {
                     layout.onItemClick(position, view, message, 0, page.selectedType)
+                    scheduleCountRefresh()
+                }
             } catch (e: Throwable) {
                 PluginCore.log("SharedMediaMultiSelect: drag selection failed:", exception = e)
             }
@@ -107,6 +109,15 @@ class SharedMediaMultiSelect {
         override fun checkPosition(position: Int, selectionFromTop: Boolean) = position
 
         override fun limitReached() = false
+
+        private val refreshCount = Runnable {
+            if (layout.isActionModeShown) refreshSelectedCount(layout)
+        }
+
+        private fun scheduleCountRefresh() {
+            AndroidUtilities.cancelRunOnUIThread(refreshCount)
+            AndroidUtilities.runOnUIThread(refreshCount, COUNT_REFRESH_DELAY_MS)
+        }
 
         private val visibleRect = Rect()
         private val location = IntArray(2)
@@ -143,12 +154,42 @@ class SharedMediaMultiSelect {
         private fun viewAt(position: Int) = listView.findViewHolderForLayoutPosition(position)?.itemView
     }
 
+    private fun refreshSelectedCount(layout: SharedMediaLayout) = runLogged("refreshSelectedCount") {
+        SharedMediaLayout::class.java.findMethod("setSelectedMessagesCount", 2)
+            ?.invoke(layout, layout.selectedFiles.sumOf { it.size() }, false)
+    }
+
+    private fun layoutField(name: String) =
+        SharedMediaLayout::class.java.declaredFields.firstOrNull { it.name == name }?.apply { isAccessible = true }
+
     private fun ensureSelectAllItem(layout: SharedMediaLayout) {
-        val actionModeLayout = layout.actionModeLayout
-        val item = actionModeLayout.findViewWithTag<View>(SELECT_ALL_TAG) ?: createSelectAllItem(layout, actionModeLayout)
+        if (layoutField("selectAllItem") != null) return
+
+        val header = layoutField("simpleActionBar")?.get(layout)
+        val headerMenu = header?.javaClass?.getMethod("createActionMode")?.invoke(header) as? LinearLayout
+        val container = headerMenu ?: layout.actionModeLayout
+
+        val item = container.findViewWithTag<View>(SELECT_ALL_TAG)
+            ?: (if (headerMenu != null) createHeaderSelectAllItem(layout, headerMenu) else createSelectAllItem(layout, container))
+            ?: return
 
         item.visibility = if (layout.closestTab in MEDIA_TABS) View.VISIBLE else View.GONE
     }
+
+    private fun createHeaderSelectAllItem(layout: SharedMediaLayout, menu: LinearLayout): View? {
+        val item = menu.safeInvoke(
+            "addItemAt", 7,
+            0, SELECT_ALL_ID, resourceId("drawable", "msg_select"), null, null, AndroidUtilities.dp(48f),
+            LocaleController.getString(resourceId("string", "SelectAll")),
+        ) as? View ?: return null
+
+        item.tag = SELECT_ALL_TAG
+        item.setOnClickListener { onSelectAllClick(layout) }
+
+        return item
+    }
+
+    private fun onSelectAllClick(layout: SharedMediaLayout) = runLogged("selectAll") { selectAllLoaded(layout) }
 
     private fun createSelectAllItem(layout: SharedMediaLayout, actionModeLayout: LinearLayout): View {
         val resourcesProvider = layout.resourcesProvider
@@ -163,13 +204,7 @@ class SharedMediaMultiSelect {
             setIcon(resourceId("drawable", "msg_select"))
             contentDescription = LocaleController.getString(resourceId("string", "SelectAll"))
             isDuplicateParentStateEnabled = false
-            setOnClickListener {
-                try {
-                    selectAllLoaded(layout)
-                } catch (e: Throwable) {
-                    PluginCore.log("SharedMediaMultiSelect: select all failed:", exception = e)
-                }
-            }
+            setOnClickListener { onSelectAllClick(layout) }
         }
 
         actionModeLayout.addView(
@@ -205,7 +240,7 @@ class SharedMediaMultiSelect {
 
         for (message in missing.dropLast(1)) {
             selected[loadIndexOf(layout, message)].put(message.id, message)
-            if (!message.canDeleteMessage(false, null)) layout.cantDeleteMessagesCount++
+            if (message.safeInvoke("canDeleteMessage", 2, false, null) != true) layout.cantDeleteMessagesCount++
         }
 
         // the last one goes through the client to refresh the counter and the action buttons
@@ -262,6 +297,8 @@ class SharedMediaMultiSelect {
 
     private companion object {
         const val SELECT_ALL_TAG = "nfl_select_all"
+        const val SELECT_ALL_ID = 7301
+        const val COUNT_REFRESH_DELAY_MS = 400L
 
         val MEDIA_TABS = SharedMediaLayout.TAB_PHOTOVIDEO..SharedMediaLayout.TAB_GIF
     }
